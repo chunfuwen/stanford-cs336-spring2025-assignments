@@ -1,0 +1,52 @@
+{
+  "data": {
+    "context_length": 256,
+    "device": "cuda:0",
+    "np_dtype": "uint16",
+    "train_data_path": "workspace/tinystories_train.uint16.bin",
+    "val_data_path": "workspace/tinystories_valid.uint16.bin"
+  },
+  "model": {
+    "context_length": 256,
+    "d_ff": 1344,
+    "d_model": 512,
+    "max_seq_len": null,
+    "num_heads": 16,
+    "num_layers": 4,
+    "rmsnorm_eps": 1e-05,
+    "rope_theta": 10000.0,
+    "torch_dtype": "float32",
+    "vocab_size": 10000
+  },
+  "optim": {
+    "beta1": 0.9,
+    "beta2": 0.999,
+    "cosine_cycle_iters": 106667,
+    "eps": 1e-08,
+    "grad_clip": 1.0,
+    "lr_max": 0.001,
+    "lr_min": 0.0001,
+    "warmup_iters": 2000,
+    "weight_decay": 0.1
+  },
+  "run": {
+    "run_name": "lr0p001",
+    "run_name_prefix": "ts_baseline",
+    "runs_dir": "runs"
+  },
+  "train": {
+    "batch_size": 12,
+    "ckpt_interval": 5000,
+    "eval_batches": 20,
+    "eval_interval": 2000,
+    "log_interval": 50,
+    "max_steps": 106667,
+    "resume_from": null,
+    "seed": 42
+  },
+  "wandb": {
+    "enable": true,
+    "project": "cs336-a1",
+    "run_name": "train"
+  }
+}

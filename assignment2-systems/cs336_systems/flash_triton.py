@@ -3,7 +3,7 @@ import torch
 import triton
 import triton.language as tl
 
-from cs336_systems.flash_pytorch import flash_bwd_recompute_impl
+from cs336_systems.flash_pytorch import flash_bwd_recompute_impl, flash_fwd_impl
 
 
 @triton.jit
@@ -609,8 +609,6 @@ class FlashAttention2Triton(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_causal: bool = False):
         # Expect (B, Q, D), (B, K, D), (B, K, D)
-        if not q.is_cuda:
-            raise RuntimeError("Triton implementation requires CUDA tensors")
         if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
             raise ValueError("Expected q/k/v to be 3D: (B, N, D)")
         if q.shape[0] != k.shape[0] or q.shape[0] != v.shape[0]:
@@ -619,6 +617,17 @@ class FlashAttention2Triton(torch.autograd.Function):
             raise ValueError("k/v shape mismatch")
         if q.shape[2] != k.shape[2]:
             raise ValueError("q/k D mismatch")
+
+        # CPU (or any non-CUDA device) fallback: use the PyTorch FlashAttention
+        # implementation instead of Triton kernels.
+        if not q.is_cuda:
+            o, L = flash_fwd_impl(q, k, v, is_causal=is_causal)
+            ctx.save_for_backward(L, q, k, v, o)
+            ctx.is_causal = is_causal
+            ctx.use_pytorch_fallback = True
+            return o
+
+        ctx.use_pytorch_fallback = False
 
         B, Q, D = q.shape
         K = k.shape[1]
@@ -666,6 +675,11 @@ class FlashAttention2Triton(torch.autograd.Function):
     @staticmethod
     def backward(ctx, do):
         (L, q, k, v, o) = ctx.saved_tensors
+        is_causal_fallback = getattr(ctx, "use_pytorch_fallback", False) or not q.is_cuda
+        if is_causal_fallback:
+            dq, dk, dv = flash_bwd_recompute_impl(q, k, v, o, do, L, ctx.is_causal)
+            return dq, dk, dv, None
+
         B, Q, D = q.shape
         K = k.shape[1]
         scale = 1.0 / math.sqrt(D)
@@ -723,4 +737,67 @@ class FlashAttention2Triton(torch.autograd.Function):
             num_warps=4,
         )
 
-        return dq, dk, dv, None    
+        return dq, dk, dv, None
+
+
+def _main() -> None:
+    import argparse
+
+    p = argparse.ArgumentParser(description="FlashAttention2Triton smoke test / demo")
+    p.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--batch", type=int, default=1)
+    p.add_argument("--heads", type=int, default=None, help="default: 4 on CUDA, 1 on CPU")
+    p.add_argument("--seq-len", type=int, default=None, help="default: 1024 on CUDA, 256 on CPU")
+    p.add_argument("--head-dim", type=int, default=64)
+    p.add_argument("--dtype", type=str, default="float32", choices=["float32", "bfloat16", "float16"])
+    args = p.parse_args()
+
+    if args.device == "auto":
+        use_cuda = torch.cuda.is_available()
+    else:
+        use_cuda = args.device == "cuda"
+        if use_cuda and not torch.cuda.is_available():
+            raise RuntimeError("--device cuda requested but CUDA is not available")
+
+    device = "cuda" if use_cuda else "cpu"
+    B = args.batch
+    H = args.heads if args.heads is not None else (4 if use_cuda else 1)
+    S = args.seq_len if args.seq_len is not None else (1024 if use_cuda else 256)
+    Dh = args.head_dim
+    dtype = getattr(torch, args.dtype)
+
+    print(f"device={device} backend={'triton' if use_cuda else 'pytorch-fallback'} "
+          f"shape=(B*H={B * H}, S={S}, D={Dh}) dtype={args.dtype}")
+
+    from cs336_systems.flash_pytorch import FlashAttention2Pytorch
+
+    for is_causal in (False, True):
+        torch.manual_seed(0)
+        q = torch.randn(B * H, S, Dh, device=device, dtype=dtype, requires_grad=True)
+        k = torch.randn(B * H, S, Dh, device=device, dtype=dtype, requires_grad=True)
+        v = torch.randn(B * H, S, Dh, device=device, dtype=dtype, requires_grad=True)
+        do = torch.randn(B * H, S, Dh, device=device, dtype=dtype)
+
+        o = FlashAttention2Triton.apply(q, k, v, is_causal)
+        o.backward(do)
+        if use_cuda:
+            torch.cuda.synchronize()
+
+        q_ref = q.detach().clone().requires_grad_(True)
+        k_ref = k.detach().clone().requires_grad_(True)
+        v_ref = v.detach().clone().requires_grad_(True)
+        o_ref = FlashAttention2Pytorch.apply(q_ref, k_ref, v_ref, is_causal)
+        o_ref.backward(do)
+
+        out_err = (o.detach() - o_ref.detach()).abs().max().item()
+        grad_err = max(
+            (q.grad - q_ref.grad).abs().max().item(),
+            (k.grad - k_ref.grad).abs().max().item(),
+            (v.grad - v_ref.grad).abs().max().item(),
+        )
+        print(f"  causal={is_causal}: out_shape={tuple(o.shape)} "
+              f"max|out_diff|={out_err:.3g} max|grad_diff|={grad_err:.3g}")
+
+
+if __name__ == "__main__":
+    _main()

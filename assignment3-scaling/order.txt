@@ -1,0 +1,143 @@
+# Local LLM training with BasicsTransformerLM
+
+## 1. Prepare data (~30 minutes worth of training tokens)
+
+uv run python -m cs336_scaling.prepare_data \
+  --input ../assignment1-basics/data/TinyStoriesV2-GPT4-train.txt \
+  --output data/tinystories_train.bin \
+  --val-output data/tinystories_val.bin \
+  --eot-token '<|endoftext|>' \
+  --max-chars 70000000 \
+  --val-fraction 0.05
+
+# Already prepared:
+# - data/tinystories_train.bin: 65,554,989 tokens (126 MB)
+# - data/tinystories_val.bin:    3,450,262 tokens (6.6 MB)
+# - vocab_size=257 (use --vocab-size 257 when training)
+#
+# At the measured CPU speed (~34.4k tokens/sec with batch=4,
+# context_length=64), 65.5M tokens is about 30-32 minutes.
+
+## 2. Train BasicsTransformerLM (~30 minute run)
+
+uv run python -m cs336_scaling.train \
+  --train-data data/tinystories_train.bin \
+  --val-data data/tinystories_val.bin \
+  --vocab-size 257 --context-length 64 \
+  --d-model 64 --num-layers 2 --num-heads 4 --d-ff 128 \
+  --batch-size 4 --max-steps 240000 \
+  --warmup-steps 1000 --log-every 500 --eval-every 10000 \
+  --eval-batches 10 --checkpoint-every 20000 \
+  --out-dir runs/tinystories_demo
+
+# Checkpoints written to:
+# - runs/tinystories_demo/checkpoints/final (model_config.json, model.pt, train_state.pt)
+# - runs/tinystories_demo/checkpoints/best
+# - runs/tinystories_demo/checkpoints/latest (when --checkpoint-every is set)
+# Metrics written to:
+# - runs/tinystories_demo/metrics.jsonl
+
+## 3. Validate/evaluate the trained checkpoint
+
+# Quick validation subset (e.g. 1M tokens)
+uv run python -m cs336_scaling.evaluate \
+  --checkpoint runs/tinystories_demo/checkpoints/best \
+  --data data/tinystories_val.bin \
+  --batch-size 8 --max-tokens 1000000 \
+  --device cpu --json-out runs/tinystories_demo/eval_best.json
+
+# Full validation file (omit --max-tokens)
+uv run python -m cs336_scaling.evaluate \
+  --checkpoint runs/tinystories_demo/checkpoints/final \
+  --data data/tinystories_val.bin \
+  --batch-size 8 --device cpu \
+  --json-out runs/tinystories_demo/eval_final.json
+
+# Reports val_loss, val_ppl (perplexity), bits_per_token, tokens/sec, and params.
+
+## 4. Generate text from the trained checkpoint
+
+uv run python -m cs336_scaling.generate \
+  --checkpoint runs/tinystories_demo/checkpoints/final \
+  --prompt "Once upon a time" --max-new-tokens 100 \
+  --temperature 0.8 --top-k 40
+
+## 5. Run tests
+
+uv run pytest tests -v
+
+## Optional: MoE FFN training
+
+# Small MoE training example
+uv run python -m cs336_scaling.train \
+  --train-data data/tinystories_train.bin \
+  --val-data data/tinystories_val.bin \
+  --vocab-size 257 --context-length 64 \
+  --d-model 64 --num-layers 2 --num-heads 4 --d-ff 128 \
+  --moe-num-experts 4 --moe-top-k 2 --moe-aux-loss-coef 0.01 \
+  --batch-size 4 --max-steps 1000 \
+  --out-dir runs/moe_demo
+
+# Larger MoE training example
+uv run python -m cs336_scaling.train \
+  --train-data data/tinystories_train.bin \
+  --val-data data/tinystories_val.bin \
+  --vocab-size 257 --context-length 128 \
+  --d-model 128 --num-layers 4 --num-heads 8 --d-ff 512 \
+  --moe-num-experts 8 --moe-top-k 2 --moe-aux-loss-coef 0.01 \
+  --batch-size 8 --max-steps 5000000 --checkpoint-every 1000 \
+  --out-dir runs/moe_large
+
+# Evaluate MoE checkpoint
+uv run python -m cs336_scaling.evaluate \
+  --checkpoint runs/moe_demo/checkpoints/best \
+  --data data/tinystories_val.bin \
+  --batch-size 8 --max-tokens 1000000 --device cpu
+
+# Generate text from MoE checkpoint
+uv run python -m cs336_scaling.generate \
+  --checkpoint runs/moe_demo/checkpoints/final \
+  --prompt "Once upon a time" --max-new-tokens 100 \
+  --temperature 0.8 --top-k 40
+
+# Note: MoE architecture is saved in model_config.json, so evaluate/generate
+# load MoE checkpoints automatically without extra flags.
+# Restore deleted assignment data file if needed:
+# git checkout -- data/isoflops_curves.json
+
+## Optional: using an existing pretokenized BPE binary
+
+uv run python -m cs336_scaling.train \
+  --train-data path/to/tokens.uint16.bin \
+  --val-data path/to/val.uint16.bin \
+  --vocab-size 10000 \
+  --context-length 128 \
+  --d-model 128 --num-layers 2 --num-heads 4 --d-ff 512 \
+  --batch-size 4 --max-steps 100 \
+  --out-dir runs/bpe_demo
+
+# For generation with a BPE vocabulary:
+uv run python -m cs336_scaling.generate \
+  --checkpoint runs/bpe_demo/checkpoints/final \
+  --prompt-ids 1,2,3 \
+  --vocab-pkl path/to/vocab.pkl \
+  --max-new-tokens 100
+
+## Resume interrupted MoE training
+
+# Current run has runs/moe_large/checkpoints/best saved at step 29950.
+# (metrics.jsonl reached step 30610, but no periodic checkpoint was configured
+# in the original command; --checkpoint-every is added below for future saves.)
+uv run python -m cs336_scaling.train \
+  --train-data data/tinystories_train.bin \
+  --val-data data/tinystories_val.bin \
+  --vocab-size 257 --context-length 128 \
+  --d-model 128 --num-layers 4 --num-heads 8 --d-ff 512 \
+  --moe-num-experts 8 --moe-top-k 2 --moe-aux-loss-coef 0.01 \
+  --batch-size 8 --max-steps 5000000 --checkpoint-every 1000 \
+  --resume runs/moe_large/checkpoints/best \
+  --out-dir runs/moe_large
+
+# If interrupted again, resume from the latest periodic checkpoint:
+#   --resume runs/moe_large/checkpoints/latest
+# (use best only when latest does not exist)

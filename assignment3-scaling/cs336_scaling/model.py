@@ -49,7 +49,17 @@ class BasicsTransformerLM(nn.Module):
         d_ff: int,
         attn_pdrop: Optional[float] = None,
         residual_pdrop: Optional[float] = None,
+        moe_num_experts: int = 1,
+        moe_top_k: int = 1,
     ):
+        if moe_num_experts < 1:
+            raise ValueError(
+                f"moe_num_experts must be >= 1, got {moe_num_experts}"
+            )
+        if not 1 <= moe_top_k <= moe_num_experts:
+            raise ValueError(
+                f"moe_top_k must be in [1, {moe_num_experts}], got {moe_top_k}"
+            )
         # Store the model configuration for serialization / deserialization
         self.config = {
             k: v
@@ -69,6 +79,8 @@ class BasicsTransformerLM(nn.Module):
                     d_ff=d_ff,
                     attn_pdrop=attn_pdrop,
                     residual_pdrop=residual_pdrop,
+                    moe_num_experts=moe_num_experts,
+                    moe_top_k=moe_top_k,
                 )
                 for _ in range(num_layers)
             ]
@@ -92,15 +104,29 @@ class BasicsTransformerLM(nn.Module):
             n_params -= self.token_embeddings.weight.numel()
         return n_params
 
-    def forward(self, x: torch.LongTensor):
-        """
-        Args:
-            x: LongTensor of shape `(batch_size, sequence_length)`.
-                Input IDs for language modeling.
+    def get_num_active_params(self, non_embedding=True):
+        """Return parameters used per token when MoE routing is active.
 
-        Returns: A FloatTensor of shape
-            (batch size, sequence_length, vocab_size) with the predicted next-word
-            distribution for each token).
+        For dense models this equals ``get_num_params``. For MoE layers, only
+        the top-k routed experts are active for each token, though all expert
+        parameters remain stored in memory.
+        """
+        n_params = self.get_num_params(non_embedding=non_embedding)
+        inactive = 0
+        for layer in self.layers:
+            ffn = layer.ffn
+            if isinstance(ffn, MoEFFN) and ffn.num_experts > ffn.top_k:
+                expert_params = sum(
+                    p.numel() for p in ffn.experts[0].parameters()
+                )
+                inactive += (ffn.num_experts - ffn.top_k) * expert_params
+        return n_params - inactive
+
+    def forward_with_aux(self, x: torch.LongTensor):
+        """Forward pass returning ``(logits, aux_loss)``.
+
+        ``aux_loss`` is the average MoE load-balancing loss across layers and is
+        a zero scalar for dense models.
         """
         _, sequence_length = x.size()
         # (batch size, sequence_length, d_model)
@@ -118,15 +144,32 @@ class BasicsTransformerLM(nn.Module):
         x = embedded_tokens + embedded_positions
         if self.residual_pdrop:
             # (batch size, sequence_length, d_model)
-            x = F.dropout(x, self.residual_pdrop)
+            x = F.dropout(x, self.residual_pdrop, training=self.training)
+        aux_losses = []
         for layer in self.layers:
             # (batch size, sequence_length, d_model)
-            x = layer(x)
+            x = layer(x, aux_losses=aux_losses)
         # (batch size, sequence_length, d_model)
         x = self.ln_final(x)
         # (batch size, sequence_length, vocab_size)
         logits = self.lm_head(x)
-        return logits
+        if aux_losses:
+            aux_loss = torch.stack(aux_losses).mean()
+        else:
+            aux_loss = torch.zeros((), device=x.device, dtype=x.dtype)
+        return logits, aux_loss
+
+    def forward(self, x: torch.LongTensor):
+        """
+        Args:
+            x: LongTensor of shape `(batch_size, sequence_length)`.
+                Input IDs for language modeling.
+
+        Returns: A FloatTensor of shape
+            (batch size, sequence_length, vocab_size) with the predicted next-word
+            distribution for each token).
+        """
+        return self.forward_with_aux(x)[0]
 
     @torch.no_grad()
     def generate(
@@ -237,6 +280,8 @@ class TransformerBlock(nn.Module):
         d_ff: int,
         attn_pdrop: Optional[float] = None,
         residual_pdrop: Optional[float] = None,
+        moe_num_experts: int = 1,
+        moe_top_k: int = 1,
     ):
         super().__init__()
         self.attn = nn.MultiheadAttention(
@@ -251,15 +296,24 @@ class TransformerBlock(nn.Module):
             batch_first=True,
         )
         self.ln1 = nn.LayerNorm(d_model, bias=False)
-        self.ffn = FFN(d_model=d_model, d_ff=d_ff)
+        if moe_num_experts > 1:
+            self.ffn = MoEFFN(
+                d_model=d_model,
+                d_ff=d_ff,
+                num_experts=moe_num_experts,
+                top_k=moe_top_k,
+            )
+        else:
+            self.ffn = FFN(d_model=d_model, d_ff=d_ff)
         self.ln2 = nn.LayerNorm(d_model, bias=False)
         self.residual_pdrop = residual_pdrop
 
-    def forward(self, x: torch.FloatTensor):
+    def forward(self, x: torch.FloatTensor, aux_losses: Optional[list] = None):
         """
         Args:
             x: FloatTensor of shape `(batch_size, sequence_length, d_model)`.
                 The input to process with the Transformer block.
+            aux_losses: Optional list collecting per-layer MoE auxiliary losses.
 
         Returns:
             FloatTensor of shape `(batch_size, sequence_length, d_model)`.
@@ -268,18 +322,26 @@ class TransformerBlock(nn.Module):
         # description in the paper.
         # Apply the multi-head self-attention sublayer
         x_ln = self.ln1(x)
-        causal_mask = nn.Transformer.generate_square_subsequent_mask(x.size(1))
+        causal_mask = nn.Transformer.generate_square_subsequent_mask(
+            x.size(1), device=x.device, dtype=x.dtype
+        )
         x_attn = self.attn(
             x_ln, x_ln, x_ln, need_weights=False, attn_mask=causal_mask, is_causal=True
         )[0]
         if self.residual_pdrop is not None:
-            x_attn = F.dropout(x_attn, self.residual_pdrop)
+            x_attn = F.dropout(x_attn, self.residual_pdrop, training=self.training)
         attn_sublayer_output = x + x_attn
 
         # Apply the feed-forward sublayer
-        x_ffn = self.ffn(self.ln2(attn_sublayer_output))
+        ffn_input = self.ln2(attn_sublayer_output)
+        if isinstance(self.ffn, MoEFFN):
+            x_ffn, aux_loss = self.ffn.forward_with_aux(ffn_input)
+            if aux_losses is not None:
+                aux_losses.append(aux_loss)
+        else:
+            x_ffn = self.ffn(ffn_input)
         if self.residual_pdrop is not None:
-            x_ffn = F.dropout(x_ffn, self.residual_pdrop)
+            x_ffn = F.dropout(x_ffn, self.residual_pdrop, training=self.training)
         ffn_sublayer_output = attn_sublayer_output + x_ffn
         return ffn_sublayer_output
 
@@ -295,3 +357,79 @@ class FFN(nn.Module):
         x = F.gelu(x)
         x = self.w2(x)
         return x
+
+
+class MoEFFN(nn.Module):
+    """Top-k sparse mixture-of-experts feed-forward network.
+
+    Each token is routed independently to its top-k experts by a learned linear
+    router. The expert outputs are combined with normalized router weights.
+    A Switch-style load-balancing auxiliary loss encourages uniform routing.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        num_experts: int,
+        top_k: int = 1,
+    ):
+        super().__init__()
+        if num_experts < 2:
+            raise ValueError("MoEFFN requires num_experts >= 2")
+        if not 1 <= top_k <= num_experts:
+            raise ValueError(
+                f"top_k must be in [1, {num_experts}], got {top_k}"
+            )
+        self.d_model = d_model
+        self.d_ff = d_ff
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.router = nn.Linear(d_model, num_experts, bias=False)
+        nn.init.normal_(self.router.weight, mean=0.0, std=0.02)
+        self.experts = nn.ModuleList(
+            [FFN(d_model=d_model, d_ff=d_ff) for _ in range(num_experts)]
+        )
+
+    def forward_with_aux(self, x: torch.Tensor):
+        original_shape = x.shape
+        flat = x.reshape(-1, self.d_model)
+        num_tokens = flat.size(0)
+
+        router_logits = self.router(flat)
+        router_probs = F.softmax(router_logits, dim=-1)
+        topk_probs, topk_indices = torch.topk(
+            router_probs, k=self.top_k, dim=-1
+        )
+        # Normalize mixture weights over the selected top-k experts.
+        topk_probs = topk_probs / (
+            topk_probs.sum(dim=-1, keepdim=True) + 1e-9
+        )
+
+        output = torch.zeros_like(flat)
+        for slot in range(self.top_k):
+            slot_indices = topk_indices[:, slot]
+            slot_weights = topk_probs[:, slot]
+            for expert_id, expert in enumerate(self.experts):
+                mask = slot_indices == expert_id
+                if not bool(mask.any().item()):
+                    continue
+                token_indices = torch.nonzero(mask, as_tuple=False).squeeze(1)
+                expert_out = expert(flat.index_select(0, token_indices))
+                weighted = expert_out * slot_weights.index_select(
+                    0, token_indices
+                ).unsqueeze(-1)
+                output = output.index_add(0, token_indices, weighted)
+
+        # Switch-style auxiliary load-balancing loss (differentiable in P_e).
+        counts = torch.bincount(
+            topk_indices.reshape(-1), minlength=self.num_experts
+        ).to(device=flat.device, dtype=router_probs.dtype)
+        fraction = counts / (num_tokens * self.top_k)
+        mean_prob = router_probs.mean(dim=0)
+        aux_loss = self.num_experts * torch.sum(fraction * mean_prob)
+
+        return output.reshape(original_shape), aux_loss
+
+    def forward(self, x: torch.Tensor):
+        return self.forward_with_aux(x)[0]

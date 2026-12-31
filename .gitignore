@@ -1,0 +1,5 @@
+# Large local datasets and training artifacts
+assignment1-basics/data/
+assignment1-basics/workspace/
+assignment3-scaling/data/*.bin
+assignment3-scaling/runs/
